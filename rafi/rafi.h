@@ -50,8 +50,9 @@ namespace rafi {
   };
   
   struct ForwardResult {
-    int numRaysAliveAcrossAllRanks;
-    int numRaysInIncomingQueueThisRank;
+    int    numRaysAliveAcrossAllRanks;
+    int    numRaysInIncomingQueueThisRank;
+    double commMs; // pure MPI time (Alltoall + Irecv/Isend/Waitall), max across ranks
   };
     
   template<typename RayT>
@@ -74,6 +75,12 @@ namespace rafi {
         _not_ forward rays */
     virtual void clearQueue() = 0;
 
+    /*! set the outgoing ray count directly from the host (H2D memcpy).
+        Use instead of a single-thread allocateOutgoing() kernel when the
+        total count is already known on the host.  Must be called before
+        any writeOutgoing() writes for that batch. */
+    virtual void setOutgoingCount(int n) = 0;
+
     /*! forward current set of (one-per-rank) outgoing ray queues,
       such that each ray ends up in the incoming ray queue on the
       rank it specified during its `emitOutoingRay()` call. This
@@ -84,7 +91,19 @@ namespace rafi {
       in this forwarding operation AND the total number of rays
       currently in flight ACROSS ALL RANKS (which can be used for
       distributed termination). */
-    virtual ForwardResult forwardRays() = 0;
+    /*! pre-allocate internal scratch buffers (sort keys/values, CUB temp
+        storage, d_begin array) at the capacity set by resizeRayQueues().
+        Must be called after resizeRayQueues(). When called, forwardRays(true)
+        will reuse these persistent buffers instead of malloc/free each call. */
+    virtual void preallocateScratch() = 0;
+
+    /*! returns a raw device pointer to the incoming ray buffer after
+        forwardRays(). Valid until the next forwardRays() call. */
+    virtual RayT* getIncomingPtr() = 0;
+
+    /*! useCachedBuffers=true uses pre-allocated scratch from preallocateScratch()
+        instead of malloc/free per call. */
+    virtual ForwardResult forwardRays(bool useCachedBuffers = false) = 0;
 
     struct {
       int rank = -1;
@@ -145,7 +164,9 @@ namespace rafi {
                                              int destination) const
   {
     pRaysOut[rayID] = ray;
-    pDestRayID[rayID] = rayID;
+    // pDestRayID[rayID] == rayID always: pre-initialised as iota in
+    // resizeRayQueues and never modified (the post-sort D2D copy that
+    // used to overwrite it has been removed).
     pDestRank[rayID] = destination;
   }
   
